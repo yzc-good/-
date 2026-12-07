@@ -245,6 +245,17 @@ a.linkbtn:hover,button.linkbtn:hover{background:#e0e7ff}
           <option value="click">点击取词</option>
           <option value="hover">悬停取词</option>
         </select>
+        <label title="按文章领域选择，术语会更准确（需重新翻译才生效）">翻译领域</label>
+        <select id="domainSel" onchange="setBaiduDomain(this.value)" title="选好领域后，重新导入或点重翻即可生效">
+          <option value="">通用</option>
+          <option value="news">新闻</option>
+          <option value="academic">学术</option>
+          <option value="medicine">医学</option>
+          <option value="it">信息技术</option>
+          <option value="finance">金融</option>
+          <option value="law">法律</option>
+        </select>
+        <label title="把同段多句合并成一段翻译，上下文更连贯；切不齐会自动退回逐行"><input type="checkbox" id="mergePara" checked style="vertical-align:middle"> 整段合并</label>
       </div>
       <!-- 听力播放器：逐句朗读 + 高亮跟随 -->
       <div class="tts-bar" id="ttsBar">
@@ -1697,6 +1708,11 @@ const _md5 = (function(){
     return le(a0)+le(b0)+le(c0)+le(d0);
   };
 })();
+// 领域选择：用户可在工具条下拉框切换，传给百度的 domain 参数
+// 实测这些值都会被百度采纳并改变译文用词
+let baiduDomain = '';        // 空字符串 = 通用（不传 domain）
+function setBaiduDomain(v){ baiduDomain = String(v || ''); }
+
 // 调用百度；joinedText 可用 \n 分隔多行，返回按行对齐的数组
 async function baiduCall(joinedText, isZ2E){
   if(baiduDisabled) throw new Error('百度通道已停用');
@@ -1705,12 +1721,14 @@ async function baiduCall(joinedText, isZ2E){
 
   const salt = String(Date.now());
   const sign = _md5(BAIDU_APPID + joinedText + salt + BAIDU_KEY);
-  const body = 'q=' + encodeURIComponent(joinedText)
+  let body = 'q=' + encodeURIComponent(joinedText)
              + '&from=' + (isZ2E ? 'zh' : 'en')
              + '&to='   + (isZ2E ? 'en' : 'zh')
              + '&appid=' + BAIDU_APPID
              + '&salt=' + salt
              + '&sign=' + sign;
+  // domain 不参与签名，可以安全追加
+  if(baiduDomain) body += '&domain=' + encodeURIComponent(baiduDomain);
 
   const j = await httpPostJson('https://fanyi-api.baidu.com/api/trans/vip/translate', body,
       {'Content-Type':'application/x-www-form-urlencoded',
@@ -1738,6 +1756,116 @@ async function baiduCall(joinedText, isZ2E){
 // 多句批量：返回按行对齐的译文数组
 async function translateBatchByBaidu(texts, isZ2E){
   return await baiduCall(texts.join('\n'), isZ2E);
+}
+
+// ===================== 整段合并 + 译后按句切回 =====================
+// 原理：把同段的多个句子合并成一整段交给百度，模型能看到完整上下文，
+// 代词指代、跨句逻辑、中文语序都会明显改善；译完再按中文标点切回逐句。
+// 若切出的句数与原文对不上（切分失败），调用方会退回逐行翻译。
+
+// 判断某个字符是否在一行「已结束」的位置（用于切分时不切断括号内的内容）
+function _tailIsOpen(s){
+  // 括号/引号是否未闭合
+  const pairs = [['（','）'],['(',')'],['「','」'],['“','”'],['《','》'],['[',']']];
+  for(let i=0;i<pairs.length;i++){
+    const o = pairs[i][0], c = pairs[i][1];
+    const oc = (s.split(o).length - 1), cc = (s.split(c).length - 1);
+    if(oc > cc) return true;
+  }
+  return false;
+}
+
+// 把一整段中文译文按句子切分，期望切成 expect 段
+// 返回数组（长度可能 != expect，由调用方判断）
+function splitTranslatedZh(text, expect){
+  const s = String(text || '').trim();
+  if(!s) return [];
+  // 1) 先按中英文句末标点切，保留标点
+  const raw = s.split(/(?<=[。！？!?；;])/);
+  const out = [];
+  for(let i=0;i<raw.length;i++){
+    const piece = raw[i];
+    if(!piece || !piece.trim()) continue;
+    // 括号未闭合 → 与下一段合并，避免切在括号中间
+    if(out.length && _tailIsOpen(out[out.length-1])){
+      out[out.length-1] += piece;
+    } else {
+      out.push(piece);
+    }
+  }
+  const clean = out.map(function(x){ return x.trim(); }).filter(Boolean);
+
+  if(clean.length === expect) return clean;
+
+  // 2) 句数偏少（常见：原文用分号、或译文合并了句子）→ 按逗号/分号再拆
+  if(clean.length < expect && expect > 1){
+    const finer = [];
+    for(let i=0;i<clean.length;i++){
+      const parts = clean[i].split(/(?<=[，,、：:])/).filter(function(x){ return x.trim(); });
+      // 只在这句还能拆、且总量仍不足时才拆
+      if(parts.length > 1 && (finer.length + parts.length + (clean.length-1-i)) <= expect + 2){
+        for(let j=0;j<parts.length;j++) finer.push(parts[j].trim());
+      } else {
+        finer.push(clean[i]);
+      }
+    }
+    if(finer.length === expect) return finer;
+    if(finer.length > 0) return finer;   // 交给调用方判断长度
+  }
+
+  return clean;
+}
+
+// 英文译文切分（中→英方向用）
+// 注意：要避开 Mr. / Dr. / U.S. 这类缩写和小数点，否则会把句子切碎
+function splitTranslatedEn(text, expect){
+  const s = String(text || '').trim();
+  if(!s) return [];
+  // 1) 先用占位符保护常见缩写中的点
+  const ABBR = ['Mr','Mrs','Ms','Dr','Prof','St','Jr','Sr','vs','etc','Inc','Ltd','Co','No','Vol','Fig','Eq','cf','al','U.S','U.K','e.g','i.e'];
+  let guard = s;
+  for(let i=0;i<ABBR.length;i++){
+    const a = ABBR[i];
+    // 转义正则特殊字符
+    const esc = a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    guard = guard.replace(new RegExp('\\b' + esc + '\\.', 'g'), a + '\u0001');
+  }
+  // 2) 保护小数点（数字.数字）
+  guard = guard.replace(/(\d)\.(\d)/g, '$1\u0001$2');
+  // 3) 按 . ! ? 后跟空白切句
+  const raw = guard.split(/(?<=[.!?])\s+/);
+  const out = raw.map(function(x){
+    return x.replace(/\u0001/g, '.').trim();
+  }).filter(Boolean);
+  return out;
+}
+
+// 尝试「整段合并翻译」：成功且能对齐就返回逐句译文数组，否则返回 null
+async function translateParagraphMerged(texts, isZ2E){
+  if(texts.length < 2) return null;          // 单句没必要合并
+  const joined = texts.join(' ');            // 用空格拼接成一整段
+  if(!joined.trim()) return null;
+
+  const arr = await baiduCall(joined, isZ2E);
+  let whole = String((arr && arr[0]) || '').trim();
+  if(!whole) return null;
+
+  // 百度可能按句返回多段（即使我们给了一行）；先合并成整段
+  if(arr.length > 1){
+    whole = arr.map(function(x){ return String(x || '').trim(); }).filter(Boolean).join('');
+  }
+
+  const pieces = isZ2E
+    ? splitTranslatedEn(whole, texts.length)
+    : splitTranslatedZh(whole, texts.length);
+
+  // 必须严格对齐，否则不采用（退回逐行）
+  if(!pieces || pieces.length !== texts.length) return null;
+  // 逐段校验：每段都要是有效译文
+  for(let i=0;i<pieces.length;i++){
+    if(!validTrans(pieces[i], isZ2E)) return null;
+  }
+  return pieces;
 }
 
 // 单句（供 translateOne 的通道链使用）
@@ -1903,9 +2031,9 @@ async function waitYoudaoCooldown(){
 }
 
 function translateEntries(entries){
-  const MAX_CHARS = 800;    // 单次请求原文总长（原始字符，服务端上限约 1000）
+  const MAX_CHARS = 1800;   // 单次请求原文总长（百度实测可吃 2000+ 字符）
   const MAX_LINES = 12;     // 单次请求最多合并几句
-  const SINGLE_MAX = 800;   // 单句超过这个长度就直接走分片兜底
+  const SINGLE_MAX = 1800;  // 单句超过这个长度就直接走分片兜底
   const stats = {done: 0};
 
   const progress = ()=>{
@@ -1940,7 +2068,37 @@ function translateEntries(entries){
       return;
     }
 
-    // ---- 1) 优先走百度批量（支持 \n 对齐，单次可传 2000+ 字符）----
+    // --- 1a) 优先尝试「整段合并」：同批多句拼成一段，让模型看到上下文 ---
+    // 成功切回且严格对齐才采用；否则往下走逐行批量
+    const mergeChk = document.getElementById('mergePara');
+    const wantMerge = !mergeChk || mergeChk.checked;   // 默认开启
+    if(wantMerge && !baiduDisabled && idxs.length >= 2 && idxs.length <= MAX_LINES){
+      try{
+        await throttleBaidu();
+        const merged = await translateParagraphMerged(texts, isZ2E);
+        if(merged && merged.length === texts.length){
+          merged.forEach((t, k)=>{
+            const s = String(t || '').trim();
+            if(s){
+              setTrans(entries[idxs[k]], s);
+              updateTr(idxs[k], s);
+              stats.done++;
+            }
+          });
+          progress();
+          return;
+        }
+        // 合并失败（切不齐）→ 不报错，继续走下面的逐行
+      }catch(err){
+        const msg = String((err && err.message) || '');
+        if(/54003|54005|限流/.test(msg)){
+          lastBaiduAt = Date.now() + 800;   // 让下面的逐行分支重新等
+        }
+        // 其它错误忽略，继续逐行
+      }
+    }
+
+    // ---- 1) 逐行批量（支持 \n 对齐，单次可传 2000+ 字符）----
     if(!baiduDisabled){
       for(let attempt = 0; attempt < 3; attempt++){
         try{

@@ -1,13 +1,13 @@
 {
   "android": {
-    "webVersion": 16,
+    "webVersion": 17,
     "type": "web",
     "files": [
       {
-        "name": "web-16.zip",
-        "url": "https://raw.githubusercontent.com/yzc-good/-/main/update/web-16.zip",
-        "size": 1177851,
-        "sha256": "5fb44c932eba03be3baf2fb90cf273c1040a46070c37ff99b1b342ef87685f1e"
+        "name": "web-17.zip",
+        "url": "https://raw.githubusercontent.com/yzc-good/-/main/update/web-17.zip",
+        "size": 1180437,
+        "sha256": "e3c920a49d1ff71a2023b5180e089e048a0932f09c82614c63dbb7afb4b91d29"
       }
     ]
   }
