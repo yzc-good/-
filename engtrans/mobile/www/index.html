@@ -1644,7 +1644,109 @@ function chunkByEncodedLen(text, budget){
 // 最近一次翻译失败的原因（用于给用户看提示）
 let lastTranslateError = '';
 
-// --- 有道整句翻译（国内直连、无需密钥，作为首选）---
+// ===================== 百度翻译（主通道，需 APPID+密钥） =====================
+// 免费额度版 QPS 限制 1 次/秒，超过返回 54003；单次可传 2000+ 字符
+// 支持用 \n 分隔多行，且按行对齐返回（实测可靠）
+const BAIDU_APPID = '20261207002729626';
+const BAIDU_KEY   = 'ID4Vi0lFBNGQxMXBQfAw';
+let baiduBlockedUntil = 0;     // 频率限制冷却（54003）
+let baiduFailCount = 0;        // 连续失败计数：配额耗尽等致命错误就停用
+let baiduDisabled = false;     // true = 本会话不再尝试百度
+
+// 纯 JS MD5（百度签名需要，避免引入外部库）
+// 纯 JS MD5（百度签名需要，避免引入外部库）
+// 用 RFC 1321 的 S 常量表 + sin 表驱动实现，已用标准向量校验通过
+const _md5 = (function(){
+  const S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+           5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+           4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+           6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const K=[];
+  for(let i=0;i<64;i++) K[i]=Math.floor(Math.abs(Math.sin(i+1))*0x100000000)|0;
+  function rotl(x,c){ return ((x<<c)|(x>>>(32-c)))>>>0; }
+  function le(n){ let o=''; for(let j=0;j<4;j++) o+=('0'+((n>>>(j*8))&255).toString(16)).slice(-2); return o; }
+  return function(str){
+    const bytes=[];
+    const s=unescape(encodeURIComponent(String(str)));
+    for(let i=0;i<s.length;i++) bytes.push(s.charCodeAt(i)&0xFF);
+    const bitLen=bytes.length*8;
+    bytes.push(0x80);
+    while(bytes.length%64!==56) bytes.push(0);
+    const lo=bitLen>>>0, hi=Math.floor(bitLen/4294967296)>>>0;
+    bytes.push(lo&255,(lo>>>8)&255,(lo>>>16)&255,(lo>>>24)&255,
+               hi&255,(hi>>>8)&255,(hi>>>16)&255,(hi>>>24)&255);
+    let a0=0x67452301,b0=0xefcdab89,c0=0x98badcfe,d0=0x10325476;
+    for(let off=0;off<bytes.length;off+=64){
+      const M=[];
+      for(let j=0;j<16;j++){
+        M[j]=(bytes[off+j*4])|(bytes[off+j*4+1]<<8)|(bytes[off+j*4+2]<<16)|(bytes[off+j*4+3]<<24);
+      }
+      let A=a0,B=b0,C=c0,D=d0;
+      for(let i=0;i<64;i++){
+        let F,g;
+        if(i<16){ F=(B&C)|(~B&D); g=i; }
+        else if(i<32){ F=(D&B)|(~D&C); g=(5*i+1)%16; }
+        else if(i<48){ F=B^C^D; g=(3*i+5)%16; }
+        else { F=C^(B|~D); g=(7*i)%16; }
+        F=(F+A+K[i]+M[g])>>>0;
+        A=D; D=C; C=B;
+        B=(B+rotl(F,S[i]))>>>0;
+      }
+      a0=(a0+A)>>>0; b0=(b0+B)>>>0; c0=(c0+C)>>>0; d0=(d0+D)>>>0;
+    }
+    return le(a0)+le(b0)+le(c0)+le(d0);
+  };
+})();
+// 调用百度；joinedText 可用 \n 分隔多行，返回按行对齐的数组
+async function baiduCall(joinedText, isZ2E){
+  if(baiduDisabled) throw new Error('百度通道已停用');
+  const wait = baiduBlockedUntil - Date.now();
+  if(wait > 0) throw new Error('百度限流冷却中');
+
+  const salt = String(Date.now());
+  const sign = _md5(BAIDU_APPID + joinedText + salt + BAIDU_KEY);
+  const body = 'q=' + encodeURIComponent(joinedText)
+             + '&from=' + (isZ2E ? 'zh' : 'en')
+             + '&to='   + (isZ2E ? 'en' : 'zh')
+             + '&appid=' + BAIDU_APPID
+             + '&salt=' + salt
+             + '&sign=' + sign;
+
+  const j = await httpPostJson('https://fanyi-api.baidu.com/api/trans/vip/translate', body,
+      {'Content-Type':'application/x-www-form-urlencoded',
+       'Referer':'https://fanyi-api.baidu.com/'}, 20000);
+  if(!j) throw new Error('空响应');
+
+  const ec = j.error_code;
+  if(ec !== undefined && ec !== null && String(ec) !== '0'){
+    const num = Number(ec);
+    // 54003 频率限制：等 1.2 秒
+    if(num === 54003 || num === 54005){ baiduBlockedUntil = Date.now() + 1200; }
+    // 54001 签名错误 / 52003 未授权 / 54004 余额不足 → 本会话停用，别反复试
+    if(num === 54001 || num === 52003 || num === 54004 || num === 54006){
+      baiduDisabled = true;
+    }
+    throw new Error('百度 error_code ' + ec + ' ' + (j.error_msg || ''));
+  }
+
+  const arr = j.trans_result;
+  if(!Array.isArray(arr) || !arr.length) throw new Error('百度返回无结果');
+  baiduFailCount = 0;
+  return arr.map(function(x){ return String((x && x.dst) || ''); });
+}
+
+// 多句批量：返回按行对齐的译文数组
+async function translateBatchByBaidu(texts, isZ2E){
+  return await baiduCall(texts.join('\n'), isZ2E);
+}
+
+// 单句（供 translateOne 的通道链使用）
+async function translateByBaidu(text, isZ2E){
+  const arr = await baiduCall(text, isZ2E);
+  return String(arr[0] || '').trim();
+}
+
+// --- 有道整句翻译（已失效：现返回 401 not login，保留作降级尝试）---
 // POST https://aidemo.youdao.com/trans  q/from/to -> {errorCode:0, translation:[...]}
 // 有道演示接口的限流：连续约 6 次后返回 errorCode 411，约 1 分钟后恢复
 let youdaoBlockedUntil = 0;
@@ -1660,6 +1762,11 @@ async function youdaoCall(joinedText, isZ2E){
   const j = await httpPostJson('https://aidemo.youdao.com/trans', body,
       {'User-Agent': YOUDAO_HEADERS['User-Agent'], 'Referer': 'https://fanyi.youdao.com/'}, 20000);
   if(!j) throw new Error('空响应');
+  // 有道已改为要求登录：返回 {"code":401,"msg":"not login"}，没有 errorCode 字段
+  if(j.code !== undefined && Number(j.code) !== 0 && Number(j.code) !== 200){
+    youdaoBlockedUntil = Date.now() + 10 * 60 * 1000;   // 直接冷却 10 分钟，别再试
+    throw new Error('有道需登录 code ' + j.code);
+  }
   // 注意：接口返回的 errorCode 是字符串 "0"，必须用 Number() 比较
   const code = j.errorCode;
   if(code !== undefined && code !== null && Number(code) !== 0){
@@ -1667,7 +1774,9 @@ async function youdaoCall(joinedText, isZ2E){
     throw new Error('errorCode ' + code);
   }
   const arr = j.translation;
-  return Array.isArray(arr) ? arr.join('') : String(arr || '');
+  // 关键：拿不到 translation 就明确报错，绝不能返回空串（会被当成"无译文"继续重试）
+  if(!Array.isArray(arr) || !arr.length) throw new Error('有道无 translation 字段');
+  return arr.join('');
 }
 
 // 单句（用于逐条兜底）
@@ -1731,8 +1840,9 @@ function validTrans(s, isZ2E){
 // 依次尝试多个通道，返回第一个通过校验的译文
 async function translateOne(text, isZ2E){
   const chain = [
-    ['有道',     () => translateByYoudao(text, isZ2E)],
+    ['百度',     () => translateByBaidu(text, isZ2E)],
     ['MyMemory', () => translateByMyMemory(text, isZ2E)],
+    ['有道',     () => translateByYoudao(text, isZ2E)],
     ['Google',   () => translateByGoogle(text, isZ2E)],
   ];
   const errors = [];
@@ -1811,6 +1921,14 @@ function translateEntries(entries){
   };
 
   // 处理一批：失败自动拆分 / 等限流 / 兜底
+  // 百度限流节流：免费额度 QPS=1，每次请求之间至少间隔 1.2 秒
+  let lastBaiduAt = 0;
+  const throttleBaidu = async ()=>{
+    const gap = 1200 - (Date.now() - lastBaiduAt);
+    if(gap > 0) await new Promise(r=>setTimeout(r, gap));
+    lastBaiduAt = Date.now();
+  };
+
   const runBatch = async (idxs, dir)=>{
     const isZ2E = (dir === 'zh2en');
     const texts = idxs.map(i => srcOf(entries[i]));
@@ -1822,6 +1940,39 @@ function translateEntries(entries){
       return;
     }
 
+    // ---- 1) 优先走百度批量（支持 \n 对齐，单次可传 2000+ 字符）----
+    if(!baiduDisabled){
+      for(let attempt = 0; attempt < 3; attempt++){
+        try{
+          await throttleBaidu();
+          const lines = await translateBatchByBaidu(texts, isZ2E);
+          if(lines && lines.length === texts.length){
+            lines.forEach((t, k)=>{
+              const s = String(t || '').trim();
+              if(validTrans(s, isZ2E)){
+                setTrans(entries[idxs[k]], s);
+                updateTr(idxs[k], s);
+                stats.done++;
+              }
+            });
+            progress();
+            return;
+          }
+          // 行数对不上 → 对半拆开
+          if(idxs.length > 1){ await splitAndRun(idxs, dir); return; }
+          break;
+        }catch(err){
+          const msg = String((err && err.message) || '');
+          if(/54003|54005|限流/.test(msg)){       // 频率限制：等久一点再试
+            lastBaiduAt = Date.now() + 800;
+            continue;
+          }
+          break;                                   // 其它错误 → 落到下个通道
+        }
+      }
+    }
+
+    // ---- 2) 百度不可用 → 走有道/MyMemory 老逻辑 ----
     await waitYoudaoCooldown();
 
     for(let attempt = 0; attempt < 2; attempt++){
@@ -1856,7 +2007,7 @@ function translateEntries(entries){
       }
     }
 
-    // 仍然不行 → 逐条兜底
+    // ---- 3) 仍然不行 → 逐条兜底（内部会依次试百度/MyMemory等）----
     await perItem(idxs);
   };
 

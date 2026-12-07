@@ -261,6 +261,13 @@ def split_document(text: str):
 # ---------------- 在线翻译（可选） ----------------
 _CACHE = {}
 
+# 百度翻译（主通道）：免费额度版 QPS=1，需节流
+BAIDU_APPID = '20261207002729626'
+BAIDU_KEY = 'ID4Vi0lFBNGQxMXBQfAw'
+_BAIDU_LOCK = __import__('threading').Lock()
+_BAIDU_LAST = [0.0]
+_BAIDU_DISABLED = [False]
+
 _CJK_RE = re.compile(r'[\u4e00-\u9fff]')
 _LATIN_RE = re.compile(r'[A-Za-z]')
 
@@ -403,8 +410,46 @@ def _valid_trans(t: str, direction: str) -> bool:
     return bool(_CJK_RE.search(t))
 
 
+def _baidu_raw(q: str, direction: str) -> list:
+    """百度翻译（主通道）。支持 \\n 多行，按行对齐返回列表。
+
+    免费额度版 QPS=1，调用方需自行节流；超过返回 54003。
+    """
+    import hashlib
+    salt = str(int(time.time() * 1000))
+    sign = hashlib.md5((BAIDU_APPID + q + salt + BAIDU_KEY).encode('utf-8')).hexdigest()
+    body = urllib.parse.urlencode({
+        'q': q,
+        'from': 'zh' if direction == 'zh2en' else 'en',
+        'to': 'en' if direction == 'zh2en' else 'zh',
+        'appid': BAIDU_APPID,
+        'salt': salt,
+        'sign': sign,
+    }).encode('utf-8')
+    req = urllib.request.Request(
+        'https://fanyi-api.baidu.com/api/trans/vip/translate', data=body,
+        headers={
+            'User-Agent': ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
+                           'AppleWebKit/537.36 Chrome/120 Safari/537.36'),
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Referer': 'https://fanyi-api.baidu.com/',
+        })
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read().decode('utf-8'))
+    ec = str(data.get('error_code') or '0')
+    if ec != '0':
+        raise RuntimeError('baidu error_code %s %s' % (ec, data.get('error_msg') or ''))
+    arr = data.get('trans_result') or []
+    if not isinstance(arr, list) or not arr:
+        raise RuntimeError('baidu 无结果')
+    return [str((x or {}).get('dst') or '') for x in arr]
+
+
 def _youdao_raw(q: str, direction: str) -> str:
-    """有道整句翻译；多行用 \\n 分隔，服务端会逐行返回。"""
+    """有道整句翻译；多行用 \\n 分隔，服务端会逐行返回。
+
+    注意：有道演示接口已改为要求登录（返回 {"code":401}），保留仅作降级尝试。
+    """
     body = urllib.parse.urlencode({
         'q': q,
         'from': 'zh-CHS' if direction == 'zh2en' else 'en',
@@ -420,17 +465,42 @@ def _youdao_raw(q: str, direction: str) -> str:
         })
     with urllib.request.urlopen(req, timeout=15) as r:
         data = json.loads(r.read().decode('utf-8'))
+    # 有道已要求登录：{"code":401,"msg":"not login"}，没有 errorCode 字段
+    if 'code' in data and str(data.get('code')) not in ('0', '200', 'None'):
+        raise RuntimeError('youdao 需登录 code ' + str(data.get('code')))
     code = str(data.get('errorCode', '0'))
     if code != '0':
         raise RuntimeError('youdao errorCode ' + code)
-    tr = data.get('translation') or []
+    tr = data.get('translation')
+    if not tr:
+        raise RuntimeError('youdao 无 translation 字段')
     return ''.join(tr) if isinstance(tr, list) else str(tr)
 
 
 def youdao_batch(texts, direction):
-    """多行合并成一次请求；行数对不上就返回 None（交给逐条兜底）。"""
+    """多行合并成一次请求；行数对不上就返回 None（交给逐条兜底）。
+
+    优先走百度（支持 \\n 按行对齐，单次可传 2000+ 字符），
+    百度不可用时退回有道。
+    """
     if not texts:
         return []
+    # 1) 百度批量
+    if not _BAIDU_DISABLED[0]:
+        try:
+            with _BAIDU_LOCK:
+                gap = 1.2 - (time.time() - _BAIDU_LAST[0])
+                if gap > 0:
+                    time.sleep(gap)
+                _BAIDU_LAST[0] = time.time()
+                lines = _baidu_raw('\n'.join(texts), direction)
+            if lines and len(lines) == len(texts):
+                return lines
+        except Exception as e:
+            msg = str(e)
+            if any(c in msg for c in ('54001', '52003', '54004', '54006')):
+                _BAIDU_DISABLED[0] = True
+    # 2) 有道兜底
     out = _youdao_raw('\n'.join(texts), direction)
     lines = out.split('\n')
     return lines if len(lines) == len(texts) else None
@@ -445,7 +515,26 @@ def online_translate(text, direction=None):
     if key in _CACHE:
         return _CACHE[key]
 
-    # 1) 有道整句翻译（国内直连、无需密钥）
+    # 1) 百度翻译（主通道，需节流：QPS=1）
+    if not _BAIDU_DISABLED[0]:
+        try:
+            with _BAIDU_LOCK:
+                gap = 1.2 - (time.time() - _BAIDU_LAST[0])
+                if gap > 0:
+                    time.sleep(gap)
+                _BAIDU_LAST[0] = time.time()
+                arr = _baidu_raw(text, direction)
+            t = (arr[0] if arr else '').strip()
+            if t and _valid_trans(t, direction):
+                _CACHE[key] = t
+                return t
+        except Exception as e:
+            msg = str(e)
+            # 签名/授权/余额类错误 → 整个会话不再尝试
+            if any(c in msg for c in ('54001', '52003', '54004', '54006')):
+                _BAIDU_DISABLED[0] = True
+
+    # 2) 有道整句翻译（已失效：返回 401 not login，保留作降级）
     try:
         t = _youdao_raw(text, direction).strip()
         if _valid_trans(t, direction):
@@ -454,7 +543,7 @@ def online_translate(text, direction=None):
     except Exception:
         pass
 
-    # 2) MyMemory（免费，按 IP 有每日额度）
+    # 3) MyMemory（免费，按 IP 有每日额度）
     try:
         pair = 'zh-CN|en' if direction == 'zh2en' else 'en|zh-CN'
         url = ('https://api.mymemory.translated.net/get?q=' +
@@ -470,7 +559,7 @@ def online_translate(text, direction=None):
     except Exception:
         pass
 
-    # 3) LibreTranslate 公共实例（备选）
+    # 4) LibreTranslate 公共实例（备选）
     src = 'zh' if direction == 'zh2en' else 'en'
     tgt = 'en' if direction == 'zh2en' else 'zh'
     for host in ('https://libretranslate.com', 'https://translate.terraprint.co'):
